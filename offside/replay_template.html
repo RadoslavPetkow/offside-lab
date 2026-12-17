@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Offside replay</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #10151a; color: #e9eef2; font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 1080px; margin: 0 auto; padding: 20px 16px 32px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 20px; margin-bottom: 14px; }
+  h1 { font-size: 26px; line-height: 1.2; margin: 0; }
+  .offside { color: #ff8a7a; }
+  .onside { color: #7fd89b; }
+  .muted { color: #9aa8b4; }
+  canvas { display: block; width: 100%; height: auto; border-radius: 6px; background: #2c5a3c; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
+  button { font: inherit; color: inherit; background: #1e2831; border: 1px solid #3a4854; border-radius: 6px; padding: 7px 12px; min-height: 40px; cursor: pointer; }
+  button[aria-pressed="true"] { background: #e9eef2; color: #10151a; border-color: #e9eef2; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #8fc3ff; outline-offset: 2px; }
+  input[type=range] { flex: 1; min-width: 180px; accent-color: #e9eef2; }
+  #clock { min-width: 190px; font-variant-numeric: tabular-nums; }
+  .key span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--c); margin-right: 6px; }
+  .key span { margin-right: 16px; }
+</style>
+</head>
+<body>
+<main>
+  <header><h1 id="verdict"></h1><span id="truth" class="muted"></span></header>
+  <canvas id="view" width="1920" height="1080" role="img" aria-label="Replay of the pass"></canvas>
+  <div class="row">
+    <button id="play">Play</button>
+    <button id="kick">Go to kick</button>
+    <input id="frame" type="range" min="0" step="1" aria-label="Frame">
+    <span id="clock"></span>
+  </div>
+  <div class="row" id="cameras" role="group" aria-label="Camera"></div>
+  <div class="row key muted">
+    <div><span style="--c:#ffd166">receiver</span><span style="--c:#ff9b85">attackers</span><span style="--c:#8fc3ff">defenders</span><span style="--c:#ffffff">ball</span></div>
+  </div>
+</main>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const D = JSON.parse(document.getElementById("data").textContent);
+const $ = id => document.getElementById(id);
+const canvas = $("view"), ctx = canvas.getContext("2d"), [W, H] = D.size;
+const B = Object.fromEntries(D.body.map((name, i) => [name, i]));
+const BONES = [["shoulder_l", "shoulder_r"], ["hip_l", "hip_r"], ["shoulder_l", "hip_l"], ["shoulder_r", "hip_r"],
+  ["hip_l", "knee_l"], ["knee_l", "foot_l"], ["hip_r", "knee_r"], ["knee_r", "foot_r"]].map(p => p.map(n => B[n]));
+let view = 1, frame = D.kickFrame, timer = null;
+
+function toCamera(p, c) {
+  const d = p.map((v, i) => v - c.position[i]);
+  return c.R.map(r => r[0] * d[0] + r[1] * d[1] + r[2] * d[2]);
+}
+function project(p) {
+  if (view === "top") {
+    const s = Math.min(W / 62, H / 74);
+    return [W / 2 + (p[0] - 77) * s, H / 2 - (p[1] - D.pitch.width / 2) * s];
+  }
+  const c = D.cameras[view], q = toCamera(p, c);
+  return q[2] > 0.1 ? [c.focal * q[0] / q[2] + W / 2, c.focal * q[1] / q[2] + H / 2] : null;
+}
+function segment(a, b, color, width, steps = 24) {
+  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineCap = "round"; ctx.beginPath();
+  let pen = false;
+  for (let i = 0; i <= steps; i++) {
+    const p = project(a.map((v, k) => v + (b[k] - v) * i / steps));
+    if (!p) { pen = false; continue; }
+    pen ? ctx.lineTo(...p) : ctx.moveTo(...p);
+    pen = true;
+  }
+  ctx.stroke();
+}
+function dot(p, radius, color) {
+  const q = p && p[0] !== null && project(p);
+  if (!q) return;
+  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(q[0], q[1], radius, 0, 7); ctx.fill();
+}
+function drawPlayer(points, color) {
+  const ok = i => points[i][0] !== null;
+  if (view === "top") return dot(points[B.hip_l], 12, color);
+  for (const [a, b] of BONES) if (ok(a) && ok(b)) segment(points[a], points[b], color, 6, 1);
+  if (ok(B.head)) dot(points[B.head], 8, color);
+}
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  for (const [a, b] of D.pitch.lines) segment([...a, 0], [...b, 0], "rgba(255,255,255,.55)", 3);
+  if (frame === D.kickFrame) segment([D.line, 0, 0], [D.line, D.pitch.width, 0], "#ffffff", 5);
+  const players = D.players[frame];
+  players.forEach((points, i) => i !== D.receiver && drawPlayer(points, i < D.nAttackers ? "#ff9b85" : "#8fc3ff"));
+  drawPlayer(players[D.receiver], "#ffd166");
+  dot(D.ball[frame], view === "top" ? 8 : 7, "#ffffff");
+  $("frame").value = frame;
+  $("clock").textContent = `frame ${frame}, ${Math.round(D.times[frame] * 1000)} ms` + (frame === D.kickFrame ? " (kick)" : "");
+  document.querySelectorAll("#cameras button").forEach(b => b.setAttribute("aria-pressed", b.dataset.view === String(view)));
+}
+function stop() { clearInterval(timer); timer = null; $("play").textContent = "Play"; }
+
+const cm = m => `${Math.abs(m * 100).toFixed(1)} cm ${m > 0 ? "past" : "behind"} the line`;
+const off = D.margin > 0;
+$("verdict").textContent = `${off ? "Offside" : "Onside"}, ${cm(D.margin)}`;
+$("verdict").className = off ? "offside" : "onside";
+$("truth").textContent = `Truth: ${D.trueMargin > 0 ? "offside" : "onside"}, ${cm(D.trueMargin)}. Real kick at ${(D.trueKick * 1000).toFixed(1)} ms.`;
+[...D.cameras.map((c, i) => [i, c.name]), ["top", "top view"]].forEach(([id, name]) => {
+  const b = document.createElement("button");
+  b.textContent = name; b.dataset.view = id;
+  b.onclick = () => { view = id; draw(); };
+  $("cameras").append(b);
+});
+$("frame").max = D.times.length - 1;
+$("frame").oninput = e => { stop(); frame = +e.target.value; draw(); };
+$("kick").onclick = () => { stop(); frame = D.kickFrame; draw(); };
+$("play").onclick = () => {
+  if (timer) return stop();
+  $("play").textContent = "Pause";
+  timer = setInterval(() => { frame = (frame + 1) % D.times.length; draw(); }, 90);
+};
+draw();
+</script>
+</body>
+</html>
